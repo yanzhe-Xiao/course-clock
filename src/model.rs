@@ -6,7 +6,8 @@ use std::{
 };
 
 use chrono::{
-    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc, Weekday,
+    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
+    Utc, Weekday,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -16,6 +17,15 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 pub type Result<T> = std::result::Result<T, String>;
 pub type Entries = BTreeMap<Uuid, Entry>;
+pub type ImportHistory = BTreeMap<Uuid, ImportedCourse>;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ImportedCourse {
+    pub id: Uuid,
+    pub entry: Entry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Uuid>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -125,8 +135,22 @@ pub struct Entry {
     pub done: bool,
     #[serde(default)]
     pub repeat: Option<RepeatRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_plan: Option<DatePlan>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conflict: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatePlan {
+    pub date: NaiveDate,
+    #[serde(default = "default_date_plan_time")]
+    pub start_time: NaiveTime,
+    pub duration_minutes: u32,
+}
+
+fn default_date_plan_time() -> NaiveTime {
+    NaiveTime::from_hms_opt(9, 0, 0).unwrap()
 }
 
 impl Entry {
@@ -147,10 +171,25 @@ impl Entry {
                 .end
                 .is_none_or(|end| self.start.is_some_and(|start| end > start))
             && self.repeat.is_none_or(|_| self.start.is_some())
+            && self.date_plan.is_none_or(|plan| {
+                self.kind == Kind::Task
+                    && self.start.is_none()
+                    && self.end.is_none()
+                    && self.lead.is_none()
+                    && self.repeat.is_none()
+                    && (1..=1440).contains(&plan.duration_minutes)
+            })
             && (self.kind != Kind::Course || self.start.is_some())
     }
 
     pub fn time_label(&self) -> String {
+        if let Some(plan) = self.date_plan {
+            return format!(
+                "{}  ·  {}",
+                plan.start_time.format("%H:%M"),
+                duration_label(plan.duration_minutes)
+            );
+        }
         let Some(start) = self.start.map(|time| time.with_timezone(&Local)) else {
             return "无截止时间".into();
         };
@@ -163,12 +202,31 @@ impl Entry {
         }
     }
 
+    pub fn date_label(&self) -> Option<String> {
+        self.date_plan
+            .map(|plan| plan.date.format("%m/%d").to_string())
+            .or_else(|| {
+                self.start
+                    .map(|start| start.with_timezone(&Local).format("%m/%d").to_string())
+            })
+    }
+
     pub fn detail_label(&self) -> String {
         [self.teacher.trim(), self.place.trim()]
             .into_iter()
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("   ·   ")
+    }
+}
+
+fn duration_label(minutes: u32) -> String {
+    let hours = minutes / 60;
+    let remaining = minutes % 60;
+    match (hours, remaining) {
+        (0, minutes) => format!("{minutes} 分钟"),
+        (hours, 0) => format!("{hours} 小时"),
+        (hours, minutes) => format!("{hours} 小时 {minutes} 分"),
     }
 }
 
@@ -191,6 +249,8 @@ pub struct Alarm {
 #[serde(default)]
 pub struct State {
     pub entries: Entries,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub imports: BTreeMap<Uuid, ImportHistory>,
     pub base: Entries,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_semester: Option<Semester>,
@@ -222,6 +282,7 @@ impl State {
                     && old.lead == new.lead
                     && old.done == new.done
                     && old.repeat == new.repeat
+                    && old.date_plan == new.date_plan
             })
         });
         self.entries = entries;
@@ -325,7 +386,7 @@ pub fn merge(base: &Entries, local: &Entries, remote: &Entries) -> (Entries, usi
     (merged, conflicts)
 }
 
-fn merge_entry(before: Option<&Entry>, ours: &Entry, theirs: &Entry) -> Option<Entry> {
+pub fn merge_entry(before: Option<&Entry>, ours: &Entry, theirs: &Entry) -> Option<Entry> {
     fn field<T: Clone + PartialEq>(before: &T, ours: &T, theirs: &T) -> Option<T> {
         if ours == theirs || theirs == before {
             Some(ours.clone())
@@ -346,6 +407,7 @@ fn merge_entry(before: Option<&Entry>, ours: &Entry, theirs: &Entry) -> Option<E
         lead: field(&before.lead, &ours.lead, &theirs.lead)?,
         done: field(&before.done, &ours.done, &theirs.done)?,
         repeat: field(&before.repeat, &ours.repeat, &theirs.repeat)?,
+        date_plan: field(&before.date_plan, &ours.date_plan, &theirs.date_plan)?,
         conflict: ours.conflict || theirs.conflict,
     };
     entry.validates().then_some(entry)
@@ -503,6 +565,7 @@ mod tests {
             lead: Some(10),
             done: false,
             repeat: Some(repeat),
+            date_plan: None,
             conflict: false,
         }
     }
@@ -518,6 +581,7 @@ mod tests {
             lead: Some(10),
             done: false,
             repeat: None,
+            date_plan: None,
             conflict: false,
         }
     }
@@ -651,6 +715,34 @@ mod tests {
         let entry = state.entries.values().next().unwrap();
         assert!(entry.teacher.is_empty());
         assert!(entry.repeat.is_none());
+        assert!(entry.date_plan.is_none());
         assert_eq!(state.semester, Semester::default());
+    }
+
+    #[test]
+    fn date_plan_validates_and_formats_its_duration() {
+        let mut entry = task(RepeatRule::Daily);
+        entry.start = None;
+        entry.repeat = None;
+        entry.lead = None;
+        entry.date_plan = Some(DatePlan {
+            date: NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+            start_time: NaiveTime::from_hms_opt(9, 30, 0).unwrap(),
+            duration_minutes: 90,
+        });
+
+        assert!(entry.validates());
+        assert_eq!(entry.time_label(), "09:30  ·  1 小时 30 分");
+
+        entry.date_plan.as_mut().unwrap().duration_minutes = 0;
+        assert!(!entry.validates());
+    }
+
+    #[test]
+    fn legacy_date_plan_defaults_to_nine_am() {
+        let plan: DatePlan =
+            serde_json::from_str(r#"{"date":"2026-11-30","duration_minutes":60}"#).unwrap();
+
+        assert_eq!(plan.start_time, NaiveTime::from_hms_opt(9, 0, 0).unwrap());
     }
 }

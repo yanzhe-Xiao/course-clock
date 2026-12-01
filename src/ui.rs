@@ -27,6 +27,7 @@ use windows_sys::Win32::{
 };
 
 use crate::{
+    import_plan::{Change, ChangeKind},
     model::{self, Entries, Entry, Kind},
     win::wide,
 };
@@ -62,6 +63,7 @@ pub enum Action {
     Choose(usize, usize),
     PickFile,
     ParseImport,
+    ToggleImport(usize),
     CommitImport,
     SaveEntry,
     ToggleEntry(Uuid),
@@ -87,8 +89,8 @@ pub enum PickerKind {
 }
 
 impl PickerKind {
-    pub fn field(self, index: usize) -> Bounds {
-        let y = 272 + index as i32 * 62;
+    pub fn field(self, index: usize, task_form: bool) -> Bounds {
+        let y = (if task_form { 334 } else { 272 }) + index as i32 * 62;
         match self {
             Self::Date => Bounds(228, y, 183, 38),
             Self::Time => Bounds(424, y, 111, 38),
@@ -275,6 +277,7 @@ pub struct View<'a> {
     pub active_page: Page,
     pub day: NaiveDate,
     pub rows: &'a [(Uuid, &'a Entry)],
+    pub import_changes: Option<&'a [Change]>,
     pub entries: &'a Entries,
     pub next: Option<&'a Entry>,
     pub scroll: usize,
@@ -288,6 +291,7 @@ pub struct View<'a> {
     pub syncing: bool,
     pub startup: bool,
     pub editing_course: bool,
+    pub date_plan_mode: bool,
     pub entry_times: Option<[EntryTime; 2]>,
     pub picker_focus: Option<Action>,
     pub fields: &'a [Field],
@@ -429,7 +433,7 @@ pub fn draw_main(
     if let Some((label, action)) = header_action {
         f.button(Bounds(w - 155, 52, 123, 36), label, action, true);
     }
-    if matches!(view.page, Page::Course(_))
+    if matches!(view.page, Page::Course(_) | Page::Preview)
         || matches!(view.page, Page::Edit(_)) && view.editing_course
     {
         let back_x = if header_action.is_some() {
@@ -577,18 +581,18 @@ pub fn draw_main(
                 Action::ParseImport,
                 true,
             );
-            draw_drop_hint(&mut f, x, 490, width);
-        }
-        Page::Preview => {
             f.text(
-                Bounds(x + 1, 112, width - 160, 26),
-                &format!("共 {} 次课程 · 请核对日期和教室", view.rows.len()),
-                13,
-                500,
+                Bounds(x, 463, width, 25),
+                "重导请沿用原文件路径，以便核对调课和停课。",
+                12,
+                400,
                 p.muted,
                 false,
             );
-            draw_rows(&mut f, x, 148, width, &view, "预览没有课程");
+            draw_drop_hint(&mut f, x, 494, width);
+        }
+        Page::Preview => {
+            scrollbar = draw_import_changes(&mut f, x, width, &view);
         }
         Page::Settings => {
             f.text(
@@ -659,21 +663,35 @@ pub fn draw_main(
         Page::Edit(id) => {
             draw_fields(&mut f, view.fields);
             if let Some(times) = view.entry_times {
-                draw_entry_times(&mut f, times, view.editing_course, view.picker_focus);
+                draw_entry_times(
+                    &mut f,
+                    times,
+                    view.editing_course,
+                    view.date_plan_mode,
+                    view.picker_focus,
+                );
             }
             let (note_y, button_y) = if view.editing_course {
                 (382, 416)
+            } else if view.date_plan_mode {
+                (0, 432)
             } else {
-                (442, 476)
+                (504, 538)
             };
-            f.text(
-                Bounds(x, note_y, width, 26),
-                "提前分钟留空可关闭提醒。",
-                12,
-                400,
-                p.muted,
-                false,
-            );
+            if note_y != 0 {
+                f.text(
+                    Bounds(x, note_y, width, 26),
+                    if view.editing_course {
+                        "提前分钟留空可关闭提醒。"
+                    } else {
+                        "提前分钟留空可关闭提醒。"
+                    },
+                    12,
+                    400,
+                    p.muted,
+                    false,
+                );
+            }
             f.button(
                 Bounds(x, button_y, 104, 38),
                 "保存",
@@ -699,10 +717,7 @@ pub fn draw_main(
         }
     }
     if !view.status.is_empty() {
-        let status_width = if matches!(
-            view.page,
-            Page::Today | Page::Week | Page::Tasks | Page::Preview
-        ) {
+        let status_width = if matches!(view.page, Page::Today | Page::Week | Page::Tasks) {
             width - 116
         } else {
             width
@@ -762,8 +777,38 @@ fn draw_fields(f: &mut Frame, fields: &[Field]) {
     }
 }
 
-fn draw_entry_times(f: &mut Frame, times: [EntryTime; 2], course: bool, focus: Option<Action>) {
-    let p = f.p;
+fn draw_entry_times(
+    f: &mut Frame,
+    times: [EntryTime; 2],
+    course: bool,
+    date_plan_mode: bool,
+    focus: Option<Action>,
+) {
+    if date_plan_mode && !course {
+        draw_picker_field(
+            f,
+            0,
+            times[0],
+            PickerKind::Date,
+            "安排日期",
+            false,
+            true,
+            true,
+            focus,
+        );
+        draw_picker_field(
+            f,
+            0,
+            times[0],
+            PickerKind::Time,
+            "开始时刻",
+            false,
+            true,
+            true,
+            focus,
+        );
+        return;
+    }
     let start_label = if course {
         "上课日期"
     } else {
@@ -775,79 +820,101 @@ fn draw_entry_times(f: &mut Frame, times: [EntryTime; 2], course: bool, focus: O
         .enumerate()
     {
         for kind in [PickerKind::Date, PickerKind::Time] {
-            let bounds @ Bounds(x, y, width, height) = kind.field(index);
             let date = kind == PickerKind::Date;
             let clear = date && time.enabled && (index == 1 || !course);
             let enabled = (index == 0 || times[0].enabled) && (date || time.enabled);
-            let action = Action::OpenPicker(index, kind);
-            let hovered = f.hover == Some(action);
-            let border = if focus == Some(action) {
-                p.accent
-            } else {
-                p.field
-            };
-            f.text(
-                Bounds(x + 1, y - 24, width, 20),
+            draw_picker_field(
+                f,
+                index,
+                time,
+                kind,
                 if date { date_label } else { "时刻" },
-                11,
-                600,
-                p.muted,
-                false,
+                clear,
+                enabled,
+                !course,
+                focus,
             );
-            f.round(
-                bounds,
-                9,
-                if hovered { p.tint } else { p.field },
-                if hovered && focus != Some(action) {
-                    p.tint
-                } else {
-                    border
-                },
-            );
-            let ink = if enabled { p.accent } else { p.muted };
-            if date {
-                f.icon(Bounds(x + 11, y + 12, 14, 14), Icon::Week, ink, false);
-            } else {
-                f.clock(x + 17, y + 19, 7, ink);
-            }
-            let value = if time.enabled {
-                time.value
-                    .format(if date { "%Y-%m-%d" } else { "%H:%M" })
-                    .to_string()
-            } else if date {
-                "选择日期".into()
-            } else {
-                "—".into()
-            };
-            f.text(
-                Bounds(x + 34, y, width - if clear { 68 } else { 52 }, height),
-                &value,
-                14,
-                500,
-                if time.enabled { p.text } else { p.muted },
-                false,
-            );
-            if enabled {
-                f.text(
-                    Bounds(x + width - if clear { 52 } else { 24 }, y, 20, height),
-                    "⌄",
-                    16,
-                    500,
-                    p.muted,
-                    true,
-                );
-                f.hit(bounds, action);
-            }
-            if clear {
-                let action = Action::ClearDate(index);
-                let button = Bounds(x + width - 28, y + 6, 22, 26);
-                if f.hover == Some(action) {
-                    f.round(button, 6, p.surface, p.surface);
-                }
-                f.text(button, "×", 16, 500, p.muted, true);
-                f.hit(button, action);
-            }
         }
+    }
+}
+
+fn draw_picker_field(
+    f: &mut Frame,
+    index: usize,
+    time: EntryTime,
+    kind: PickerKind,
+    label: &str,
+    clear: bool,
+    enabled: bool,
+    task_form: bool,
+    focus: Option<Action>,
+) {
+    let p = f.p;
+    let bounds @ Bounds(x, y, width, height) = kind.field(index, task_form);
+    let date = kind == PickerKind::Date;
+    let action = Action::OpenPicker(index, kind);
+    let hovered = f.hover == Some(action);
+    let border = if focus == Some(action) {
+        p.accent
+    } else {
+        p.field
+    };
+    f.text(
+        Bounds(x + 1, y - 24, width, 20),
+        label,
+        11,
+        600,
+        p.muted,
+        false,
+    );
+    f.round(
+        bounds,
+        9,
+        if hovered { p.tint } else { p.field },
+        if hovered && focus != Some(action) {
+            p.tint
+        } else {
+            border
+        },
+    );
+    let ink = if enabled { p.accent } else { p.muted };
+    if date {
+        f.icon(Bounds(x + 11, y + 12, 14, 14), Icon::Week, ink, false);
+    } else {
+        f.clock(x + 17, y + 19, 7, ink);
+    }
+    let value = if time.enabled {
+        time.value
+            .format(if date { "%Y-%m-%d" } else { "%H:%M" })
+            .to_string()
+    } else if date {
+        "选择日期".into()
+    } else {
+        "—".into()
+    };
+    f.text(
+        Bounds(x + 34, y, width - if clear { 68 } else { 52 }, height),
+        &value,
+        14,
+        500,
+        if time.enabled { p.text } else { p.muted },
+        false,
+    );
+    if enabled {
+        f.chevron_down(
+            Bounds(x + width - if clear { 52 } else { 24 }, y + 13, 16, 12),
+            p.muted,
+        );
+        f.hit(bounds, action);
+    }
+    if clear {
+        let action = Action::ClearDate(index);
+        let button = Bounds(x + width - 28, y + 6, 22, 26);
+        if f.hover == Some(action) {
+            f.round(button, 6, p.surface, p.surface);
+        }
+        f.text(button, "×", 16, 500, p.muted, true);
+        f.hit(button, action);
     }
 }
 
@@ -1677,6 +1744,165 @@ fn draw_conflicts(f: &mut Frame, x: i32, y: i32, w: i32, view: &View<'_>) -> Opt
     scrollbar
 }
 
+fn draw_import_changes(f: &mut Frame, x: i32, w: i32, view: &View<'_>) -> Option<Scrollbar> {
+    let changes = view.import_changes.unwrap_or_default();
+    let p = f.p;
+    if changes.is_empty() {
+        f.text(
+            Bounds(x, 109, w, 35),
+            "课表没有变更",
+            14,
+            500,
+            p.text,
+            false,
+        );
+        return None;
+    }
+    let [mut added, mut updated, mut removed, mut selected] = [0; 4];
+    for change in changes {
+        match change.kind {
+            ChangeKind::Add => added += 1,
+            ChangeKind::Update => updated += 1,
+            ChangeKind::Remove => removed += 1,
+        }
+        selected += usize::from(change.selected);
+    }
+    f.text(
+        Bounds(x, 104, w, 26),
+        &format!("新增 {added}  ·  调课或更新 {updated}  ·  停课 {removed}  ·  已选 {selected} 项"),
+        13,
+        700,
+        p.text,
+        false,
+    );
+    f.text(
+        Bounds(x, 131, w, 24),
+        "点击条目勾选要应用的变更。与本地修改冲突的条目默认保留本地。",
+        12,
+        400,
+        p.muted,
+        false,
+    );
+    const ROW_HEIGHT: i32 = 92;
+    let y = 164;
+    let viewport = Bounds(x, y, w - SCROLL_GUTTER, (f.height - y - 36).max(1));
+    let (offset, scrollbar) = f.scrollbar(
+        viewport,
+        changes.len() as i32 * ROW_HEIGHT,
+        view.detail_scroll,
+    );
+    f.with_clip(viewport, |f| {
+        let start = (offset / ROW_HEIGHT) as usize;
+        let visible = (viewport.3 / ROW_HEIGHT + 2) as usize;
+        for (index, change) in changes.iter().enumerate().skip(start).take(visible) {
+            let top = y + index as i32 * ROW_HEIGHT - offset;
+            let row = Bounds(x, top, viewport.2, ROW_HEIGHT - 7);
+            let action = Action::ToggleImport(index);
+            f.round(
+                row,
+                10,
+                if f.hover == Some(action) {
+                    p.tint
+                } else {
+                    p.surface
+                },
+                p.line,
+            );
+            f.hit(row, action);
+            let check = Bounds(x + 14, top + 14, 18, 18);
+            f.round(
+                check,
+                4,
+                if change.selected { p.accent } else { p.surface },
+                if change.selected { p.accent } else { p.muted },
+            );
+            if change.selected {
+                f.text(check, "✓", 12, 700, p.accent_ink, true);
+            }
+            let (label, ink) = match change.kind {
+                ChangeKind::Add => ("新增", p.accent),
+                ChangeKind::Update
+                    if change.before.as_ref().is_some_and(|before| {
+                        before.start != change.course().start || before.end != change.course().end
+                    }) =>
+                {
+                    ("调课", p.accent)
+                }
+                ChangeKind::Update => ("更新", p.accent),
+                ChangeKind::Remove => ("停课", p.danger),
+            };
+            let label = if change.protected {
+                if change.selected {
+                    format!("{label} · 采用文件")
+                } else {
+                    format!("{label} · 保留本地")
+                }
+            } else {
+                label.to_string()
+            };
+            let title = format!("{label}   {}", change.course().title);
+            let text = |f: &mut Frame, dy, value: &str, size, weight, ink| {
+                f.text(
+                    Bounds(x + 44, top + dy, viewport.2 - 58, 21),
+                    value,
+                    size,
+                    weight,
+                    ink,
+                    false,
+                );
+            };
+            text(f, 10, &title, 14, 700, ink);
+            if let Some(before) = &change.before {
+                let renamed = before.title != change.course().title;
+                text(
+                    f,
+                    33,
+                    &import_course_line("原", before, renamed),
+                    12,
+                    400,
+                    p.muted,
+                );
+            } else if change.kind == ChangeKind::Update {
+                text(f, 33, "原课次已在本机删除", 12, 400, p.muted);
+            }
+            if let Some(after) = &change.after {
+                let dy = if change.kind == ChangeKind::Update {
+                    54
+                } else {
+                    33
+                };
+                text(
+                    f,
+                    dy,
+                    &import_course_line("新", after, false),
+                    12,
+                    400,
+                    p.text,
+                );
+            }
+        }
+    });
+    scrollbar
+}
+
+fn import_course_line(label: &str, entry: &Entry, include_title: bool) -> String {
+    let date = entry
+        .start
+        .map(|start| start.with_timezone(&Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let title = if include_title {
+        entry.title.as_str()
+    } else {
+        ""
+    };
+    format!(
+        "{label}   {date} {}   {}   {}",
+        entry.time_label(),
+        title,
+        entry.detail_label()
+    )
+}
+
 fn draw_rows(f: &mut Frame, x: i32, y: i32, w: i32, view: &View, empty: &str) {
     let p = f.p;
     if view.rows.is_empty() {
@@ -1721,13 +1947,9 @@ fn draw_rows(f: &mut Frame, x: i32, y: i32, w: i32, view: &View, empty: &str) {
             (p.surface, p.line)
         };
         f.round(row, 10, bg, stroke);
-        if view.page != Page::Preview {
-            f.hit(row, action);
-        }
+        f.hit(row, action);
 
-        let date = entry
-            .start
-            .map(|start| start.with_timezone(&Local).format("%m/%d").to_string());
+        let date = entry.date_label();
         let clock = entry.time_label();
         let title = if entry.conflict {
             format!("{}  ·  冲突副本", entry.title)
@@ -1736,14 +1958,9 @@ fn draw_rows(f: &mut Frame, x: i32, y: i32, w: i32, view: &View, empty: &str) {
         };
         if entry.kind == Kind::Course {
             f.round(Bounds(x + 10, top + 11, 104, 35), 8, p.tint, p.tint);
-            let label = if view.page == Page::Preview {
-                date.as_deref().unwrap_or_default()
-            } else {
-                &clock
-            };
             f.text(
                 Bounds(x + 11, top + 10, 102, 37),
-                label,
+                &clock,
                 12,
                 700,
                 p.accent,
@@ -1757,14 +1974,9 @@ fn draw_rows(f: &mut Frame, x: i32, y: i32, w: i32, view: &View, empty: &str) {
                 p.text,
                 false,
             );
-            let subtitle = if view.page == Page::Preview {
-                format!("{clock}    {}", entry.detail_label())
-            } else {
-                entry.detail_label()
-            };
             f.text(
                 Bounds(x + 128, top + 30, w - 148, 22),
-                &subtitle,
+                &entry.detail_label(),
                 11,
                 400,
                 p.muted,
@@ -1825,7 +2037,7 @@ fn draw_rows(f: &mut Frame, x: i32, y: i32, w: i32, view: &View, empty: &str) {
     }
 }
 
-pub const TOAST_WIDTH: i32 = 380;
+pub const TOAST_WIDTH: i32 = 350;
 pub const TOAST_HEIGHT: i32 = 186;
 
 pub fn draw_toast(
@@ -1852,10 +2064,10 @@ pub fn draw_toast(
     } else {
         "待办提醒"
     };
-    f.text(Bounds(56, 15, 245, 24), label, 12, 700, p.accent, false);
-    f.button(Bounds(338, 13, 28, 28), "×", Action::Dismiss, false);
+    f.text(Bounds(56, 15, 235, 24), label, 12, 700, p.accent, false);
+    f.button(Bounds(308, 13, 28, 28), "×", Action::Dismiss, false);
     f.text(
-        Bounds(18, 48, 344, 34),
+        Bounds(18, 48, 314, 34),
         &entry.title,
         21,
         700,
@@ -1863,7 +2075,7 @@ pub fn draw_toast(
         false,
     );
     f.text(
-        Bounds(19, 86, 336, 21),
+        Bounds(19, 86, 312, 21),
         &entry.time_label(),
         13,
         600,
@@ -1876,13 +2088,13 @@ pub fn draw_toast(
     } else {
         &detail
     };
-    f.text(Bounds(19, 108, 336, 21), place, 12, 400, p.muted, false);
+    f.text(Bounds(19, 108, 312, 21), place, 12, 400, p.muted, false);
     if !test {
-        f.button(Bounds(18, 141, 92, 31), "查看", Action::OpenReminder, true);
-        f.button(Bounds(120, 141, 108, 31), "5 分钟后", Action::Snooze, false);
+        f.button(Bounds(18, 141, 88, 31), "查看", Action::OpenReminder, true);
+        f.button(Bounds(114, 141, 104, 31), "5 分钟后", Action::Snooze, false);
         if entry.kind == Kind::Task {
             f.button(
-                Bounds(238, 141, 108, 31),
+                Bounds(226, 141, 108, 31),
                 "完成",
                 Action::DoneReminder,
                 false,
@@ -2289,6 +2501,39 @@ impl Frame {
             GdipDrawEllipse(self.g, pen, cx - r, cy - r, r * 2.0, r * 2.0);
             GdipDrawLine(self.g, pen, cx, cy - r / 2.0, cx, cy);
             GdipDrawLine(self.g, pen, cx, cy, cx + r / 2.0, cy);
+            GdipDeletePen(pen);
+        }
+    }
+
+    fn chevron_down(&self, bounds: Bounds, stroke: u32) {
+        if self.g.is_null() {
+            return;
+        }
+        self.gflush();
+        let (x, y, w, h) = self.px(bounds);
+        unsafe {
+            let mut pen = null_mut();
+            if GdipCreatePen1(argb(stroke), scale(1, self.dpi) as f32, UnitPixel, &mut pen) != 0 {
+                return;
+            }
+            GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, LineCapRound);
+            GdipSetPenLineJoin(pen, LineJoinRound);
+            GdipDrawLine(
+                self.g,
+                pen,
+                x + w * 0.18,
+                y + h * 0.28,
+                x + w * 0.5,
+                y + h * 0.7,
+            );
+            GdipDrawLine(
+                self.g,
+                pen,
+                x + w * 0.5,
+                y + h * 0.7,
+                x + w * 0.82,
+                y + h * 0.28,
+            );
             GdipDeletePen(pen);
         }
     }

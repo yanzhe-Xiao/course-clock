@@ -2,6 +2,7 @@
 
 mod app;
 mod import;
+mod import_plan;
 mod model;
 mod sync;
 mod ui;

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Cursor,
+    ops::RangeInclusive,
 };
 
 use chrono::{
@@ -94,6 +95,7 @@ fn course(
         done: false,
         lead: Some(10),
         repeat: None,
+        date_plan: None,
         conflict: false,
     }
 }
@@ -195,13 +197,17 @@ pub fn csv(bytes: &[u8], monday: NaiveDate, campus: Campus) -> Result<Entries> {
             }
         }
     }
-    if entries.is_empty() {
-        return Err("CSV 中没有课程".into());
-    }
     Ok(entries)
 }
 
-pub fn html(bytes: &[u8], monday: NaiveDate, campus: Campus) -> Result<Entries> {
+#[derive(Default)]
+pub struct Schedule {
+    pub entries: Entries,
+    pub identity: BTreeMap<Uuid, Uuid>,
+    pub aliases: BTreeMap<Uuid, Uuid>,
+}
+
+pub fn html(bytes: &[u8], monday: NaiveDate, campus: Campus) -> Result<Schedule> {
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => std::borrow::Cow::Borrowed(text),
         Err(_) => encoding_rs::GBK
@@ -297,10 +303,13 @@ pub fn html(bytes: &[u8], monday: NaiveDate, campus: Campus) -> Result<Entries> 
     if rows.is_empty() {
         return Err("没有从 HTML 中解析出带周次和节次的课程".into());
     }
-    Ok(rows)
+    Ok(Schedule {
+        entries: rows,
+        ..Schedule::default()
+    })
 }
 
-fn nwpu_html(text: &str, monday: NaiveDate, campus: Campus) -> Result<Entries> {
+fn nwpu_html(text: &str, monday: NaiveDate, campus: Campus) -> Result<Schedule> {
     if monday.weekday() != Weekday::Mon {
         return Err("第一教学周的日期须为周一".into());
     }
@@ -326,7 +335,7 @@ fn nwpu_html(text: &str, monday: NaiveDate, campus: Campus) -> Result<Entries> {
     )
     .map_err(|error| error.to_string())?;
     let schedule_separator = Regex::new(r"(?is)<br\s*/?>|;").map_err(|error| error.to_string())?;
-    let mut entries = Entries::new();
+    let mut result = Schedule::default();
     let slots = campus.slots();
     for row_capture in row_re.captures_iter(text) {
         let row = &row_capture[1];
@@ -337,14 +346,17 @@ fn nwpu_html(text: &str, monday: NaiveDate, campus: Campus) -> Result<Entries> {
         if course_code.is_none() {
             continue;
         }
-        let title = title_re
-            .captures(row)
+        let title_capture = title_re.captures(row);
+        let title = title_capture
+            .as_ref()
             .map(|capture| html_text(&cultivate_re.replace_all(&capture[1], " ")))
             .filter(|title| !title.is_empty())
             .or_else(|| {
                 course_code.map(|code| code.split('[').next().unwrap_or(code).trim().to_string())
             })
             .ok_or("西工大课表行缺少课程名称")?;
+        let legacy_title = title_capture.as_ref().map(|capture| html_text(&capture[1]));
+        let identity = course_code.map(|code| Uuid::new_v5(&Uuid::NAMESPACE_OID, code.as_bytes()));
         let teacher = teacher_re
             .captures(row)
             .map(|capture| capture[1].trim().to_string())
@@ -409,14 +421,24 @@ fn nwpu_html(text: &str, monday: NaiveDate, campus: Campus) -> Result<Entries> {
                     Some(at(date, slots[last - 1].1)),
                 );
                 let key = format!("nwpu-html:{course_code:?}:{date}:{first}:{title}");
-                entries.insert(Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes()), entry);
+                let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes());
+                result.entries.insert(id, entry);
+                if let Some(identity) = identity {
+                    result.identity.insert(id, identity);
+                }
+                if let Some(legacy_title) = legacy_title.as_ref().filter(|old| *old != &title) {
+                    let key = format!("nwpu-html:{course_code:?}:{date}:{first}:{legacy_title}");
+                    result
+                        .aliases
+                        .insert(id, Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes()));
+                }
             }
         }
     }
-    if entries.is_empty() {
+    if result.entries.is_empty() {
         return Err("没有从西工大课表 HTML 中解析出课程".into());
     }
-    Ok(entries)
+    Ok(result)
 }
 
 fn chinese_day(text: &str) -> Option<u32> {
@@ -539,23 +561,27 @@ fn week_numbers(text: &str) -> Result<BTreeSet<u32>> {
 }
 
 pub struct Calendar {
-    pub entries: Entries,
+    pub schedule: Schedule,
     pub skipped: usize,
     pub recurring: bool,
+    pub window: RangeInclusive<DateTime<Utc>>,
 }
 
 pub fn ics(bytes: &[u8], now: DateTime<Utc>) -> Result<Calendar> {
+    let window_start = now - Duration::days(180);
+    let window_end = now + Duration::days(550);
     let mut result = Calendar {
-        entries: Entries::new(),
+        schedule: Schedule::default(),
         skipped: 0,
         recurring: false,
+        window: window_start..=window_end,
     };
     let mut overrides = BTreeMap::new();
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-    let window_start = now - Duration::days(180);
-    let window_end = now + Duration::days(550);
+    let mut seen_calendar = false;
     for calendar in ical::IcalParser::new(Cursor::new(bytes)) {
         let calendar = calendar.map_err(|error| format!("无法读取 ICS：{error}"))?;
+        seen_calendar = true;
         for event in calendar.events {
             let props = &event.properties;
             let find = |name: &str| props.iter().find(|p| p.name.eq_ignore_ascii_case(name));
@@ -632,7 +658,14 @@ pub fn ics(bytes: &[u8], now: DateTime<Utc>) -> Result<Calendar> {
                 .filter(|p| matches!(p.name.as_str(), "RRULE" | "RDATE" | "EXDATE"))
                 .collect();
             if rules.is_empty() {
-                result.entries.insert(item_id(start), entry_at(start));
+                let id = item_id(start);
+                result.schedule.entries.insert(id, entry_at(start));
+                if !uid.is_empty() {
+                    result
+                        .schedule
+                        .identity
+                        .insert(id, Uuid::new_v5(&Uuid::NAMESPACE_OID, uid.as_bytes()));
+                }
                 continue;
             }
             result.recurring = true;
@@ -654,19 +687,23 @@ pub fn ics(bytes: &[u8], now: DateTime<Utc>) -> Result<Calendar> {
             }
             for time in occurrences.dates {
                 let time = time.with_timezone(&Utc);
-                result.entries.insert(item_id(time), entry_at(time));
+                result
+                    .schedule
+                    .entries
+                    .insert(item_id(time), entry_at(time));
             }
         }
     }
     for (id, entry) in overrides {
         if let Some(entry) = entry {
-            result.entries.insert(id, entry);
+            result.schedule.entries.insert(id, entry);
         } else {
-            result.entries.remove(&id);
+            result.schedule.entries.remove(&id);
+            result.schedule.identity.remove(&id);
         }
     }
-    if result.entries.is_empty() {
-        return Err("ICS 中没有可导入的带时间事件".into());
+    if !seen_calendar {
+        return Err("ICS 中没有找到日历".into());
     }
     Ok(result)
 }
@@ -806,7 +843,7 @@ DTSTART;TZID=Asia/Shanghai:20261117T083000\r\nDTEND;TZID=Asia/Shanghai:20261117T
 SUMMARY:调课\r\nLOCATION:教 B102\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let now = "2026-11-18T05:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let calendar = ics(text.as_bytes(), now).unwrap();
-        let mut entries: Vec<_> = calendar.entries.values().collect();
+        let mut entries: Vec<_> = calendar.schedule.entries.values().collect();
         entries.sort_by_key(|entry| entry.start);
         assert_eq!(calendar.skipped, 0);
         assert_eq!(entries.len(), 3);
@@ -835,7 +872,7 @@ SUMMARY:调课\r\nLOCATION:教 B102\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         </tr></table>"#;
         let monday = NaiveDate::from_ymd_opt(2026, 9, 7).unwrap();
         let entries = html(text.as_bytes(), monday, Campus::Changan).unwrap();
-        let mut values: Vec<_> = entries.values().collect();
+        let mut values: Vec<_> = entries.entries.values().collect();
         values.sort_by_key(|entry| entry.start);
         assert_eq!(values.len(), 4);
         assert_eq!(values[0].title, "数据结构");
@@ -861,6 +898,7 @@ SUMMARY:调课\r\nLOCATION:教 B102\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let monday = NaiveDate::from_ymd_opt(2026, 8, 31).unwrap();
         let entries = html(text.as_bytes(), monday, Campus::Changan).unwrap();
         let mut dates: Vec<_> = entries
+            .entries
             .values()
             .map(|entry| entry.start.unwrap().date_naive().to_string())
             .collect();
@@ -880,6 +918,7 @@ SUMMARY:调课\r\nLOCATION:教 B102\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         );
         assert!(
             entries
+                .entries
                 .values()
                 .all(|entry| entry.title == "High Performance Computing"
                     && entry.place == "长安校区 教西 D-301")
@@ -898,7 +937,7 @@ SUMMARY:调课\r\nLOCATION:教 B102\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             Campus::Changan,
         )
         .unwrap();
-        println!("real NWPU HTML entries: {}", entries.len());
-        assert!(entries.len() > 10);
+        println!("real NWPU HTML entries: {}", entries.entries.len());
+        assert!(entries.entries.len() > 10);
     }
 }
